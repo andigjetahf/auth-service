@@ -31,8 +31,11 @@ export class LdapService {
         });
       });
 
-      // 2. Search for user by sAMAccountName or userPrincipalName
-      const sanitizedUser = this.sanitizeLdapFilter(username);
+      // 2. Search for user by sAMAccountName or userPrincipalName (strip optional DOMAIN\ prefix)
+      const normalizedUsername = username.includes('\\')
+        ? username.split('\\').pop()!.trim()
+        : username.trim();
+      const sanitizedUser = this.sanitizeLdapFilter(normalizedUsername);
       const searchFilter = `(|(sAMAccountName=${sanitizedUser})(userPrincipalName=${sanitizedUser})(mail=${sanitizedUser}))`;
       const searchOptions: ldap.SearchOptions = {
         filter: searchFilter,
@@ -129,7 +132,7 @@ export class LdapService {
         );
       });
 
-      const isAdminByUsername = config.adminUsernames.includes(username.toLowerCase());
+      const isAdminByUsername = config.adminUsernames.includes(normalizedUsername.toLowerCase());
       const isAdmin = isAdminByGroup || isAdminByUsername;
 
       // Check User / Student Group (CTFUser)
@@ -160,10 +163,10 @@ export class LdapService {
       }
 
       const authenticatedUser: AuthenticatedUser = {
-        id: attributes.sAMAccountName || username,
-        username: attributes.sAMAccountName || username,
-        email: attributes.mail || attributes.userPrincipalName || `${username}@harryfultz.local`,
-        displayName: attributes.displayName || attributes.cn || username,
+        id: attributes.sAMAccountName || normalizedUsername,
+        username: attributes.sAMAccountName || normalizedUsername,
+        email: attributes.mail || attributes.userPrincipalName || `${normalizedUsername}@harryfultz.local`,
+        displayName: attributes.displayName || attributes.cn || normalizedUsername,
         role: isAdmin ? 'ADMIN' : 'USER',
         ldapDn: userDn,
       };
@@ -174,7 +177,7 @@ export class LdapService {
           id: authenticatedUser.id,
           username: authenticatedUser.username,
           email: authenticatedUser.email,
-          displayName: attributes.displayName || attributes.cn || username,
+          displayName: authenticatedUser.displayName,
           role: isAdmin ? 'ADMIN' : 'USER',
         },
         config.jwt.secret,
@@ -332,7 +335,22 @@ export class LdapService {
   }
 
   private sanitizeLdapFilter(input: string): string {
-    return input.replace(/([\\*()\\0])/g, '\\$1');
+    return input.replace(/[\\*()\0]/g, (ch) => {
+      switch (ch) {
+        case '\\':
+          return '\\5c';
+        case '*':
+          return '\\2a';
+        case '(':
+          return '\\28';
+        case ')':
+          return '\\29';
+        case '\0':
+          return '\\00';
+        default:
+          return ch;
+      }
+    });
   }
 
   /**

@@ -3,6 +3,46 @@ import jwt from 'jsonwebtoken';
 import { ldapService } from './ldap.service';
 import { config } from './config';
 
+const RATE_WINDOW_MS = 5 * 60 * 1000;
+const MAX_FAILED_LOGIN_ATTEMPTS = 10;
+const MAX_PASSWORD_CHANGE_ATTEMPTS = 5;
+
+const failedLoginAttempts = new Map<string, number[]>();
+const passwordChangeAttempts = new Map<string, number[]>();
+
+function auditAuthEvent(event: string, details: Record<string, unknown>): void {
+  console.log(
+    `[SECURITY_AUDIT] ${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      service: 'auth-service',
+      event,
+      ...details,
+    })}`
+  );
+}
+
+function pruneAndCount(store: Map<string, number[]>, key: string, windowMs: number): number[] {
+  const now = Date.now();
+  const kept = (store.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (kept.length === 0) {
+    store.delete(key);
+  } else {
+    store.set(key, kept);
+  }
+  return kept;
+}
+
+function recordAttempt(store: Map<string, number[]>, key: string, windowMs: number): number {
+  const list = pruneAndCount(store, key, windowMs);
+  list.push(Date.now());
+  store.set(key, list);
+  return list.length;
+}
+
+function getClientIp(req: Request): string {
+  return (req.ip || req.socket.remoteAddress || 'unknown').trim();
+}
+
 export const login = async (req: Request, res: Response) => {
   const { username, password } = req.body;
 
@@ -13,14 +53,41 @@ export const login = async (req: Request, res: Response) => {
     });
   }
 
+  const normalizedUser = String(username).trim().toLowerCase();
+  const clientIp = getClientIp(req);
+  const rateKey = `${clientIp}:${normalizedUser}`;
+  const recentFailures = pruneAndCount(failedLoginAttempts, rateKey, RATE_WINDOW_MS);
+
+  if (recentFailures.length >= MAX_FAILED_LOGIN_ATTEMPTS) {
+    auditAuthEvent('LOGIN_RATE_LIMITED', {
+      username: normalizedUser,
+      ip: clientIp,
+      recentFailures: recentFailures.length,
+    });
+    return res.status(429).json({
+      status: 'RATE_LIMITED',
+      message: 'Shumë tentativa të dështuara hyrjeje. Ju lutem prisni 5 minuta dhe provoni përsëri.',
+    });
+  }
+
   try {
     const authResult = await ldapService.authenticate(username, password);
 
     if (authResult.status === 'SUCCESS') {
+      failedLoginAttempts.delete(rateKey);
+      auditAuthEvent('LOGIN_SUCCESS', {
+        username: normalizedUser,
+        role: authResult.user?.role ?? 'USER',
+        ip: clientIp,
+      });
       return res.status(200).json(authResult);
     }
 
     if (authResult.status === 'MUST_CHANGE_PASSWORD') {
+      auditAuthEvent('LOGIN_MUST_CHANGE_PASSWORD', {
+        username: normalizedUser,
+        ip: clientIp,
+      });
       return res.status(200).json(authResult);
     }
 
@@ -29,9 +96,29 @@ export const login = async (req: Request, res: Response) => {
       authResult.status === 'ACCOUNT_EXPIRED' ||
       authResult.status === 'UNAUTHORIZED_GROUP'
     ) {
+      recordAttempt(failedLoginAttempts, rateKey, RATE_WINDOW_MS);
+      auditAuthEvent('LOGIN_DENIED', {
+        username: normalizedUser,
+        reason: authResult.status,
+        ip: clientIp,
+      });
       return res.status(403).json(authResult);
     }
 
+    if (authResult.status === 'SERVICE_ERROR') {
+      auditAuthEvent('LOGIN_SERVICE_ERROR', {
+        username: normalizedUser,
+        ip: clientIp,
+      });
+      return res.status(503).json(authResult);
+    }
+
+    recordAttempt(failedLoginAttempts, rateKey, RATE_WINDOW_MS);
+    auditAuthEvent('LOGIN_FAILED', {
+      username: normalizedUser,
+      reason: authResult.status,
+      ip: clientIp,
+    });
     return res.status(401).json(authResult);
   } catch (error: any) {
     return res.status(500).json({
@@ -43,6 +130,16 @@ export const login = async (req: Request, res: Response) => {
 
 export const changePassword = async (req: Request, res: Response) => {
   const { mustChangePasswordToken, newPassword } = req.body;
+  const clientIp = getClientIp(req);
+
+  const attempts = pruneAndCount(passwordChangeAttempts, clientIp, RATE_WINDOW_MS);
+  if (attempts.length >= MAX_PASSWORD_CHANGE_ATTEMPTS) {
+    auditAuthEvent('PASSWORD_CHANGE_RATE_LIMITED', { ip: clientIp });
+    return res.status(429).json({
+      success: false,
+      message: 'Shumë tentativa për ndryshimin e fjalëkalimit. Prisni 5 minuta.',
+    });
+  }
 
   if (!mustChangePasswordToken || !newPassword) {
     return res.status(400).json({
@@ -51,18 +148,21 @@ export const changePassword = async (req: Request, res: Response) => {
     });
   }
 
-  if (newPassword.length < 8) {
+  if (String(newPassword).length < 10) {
     return res.status(400).json({
       success: false,
-      message: 'New password does not meet complexity requirements (minimum 8 characters).',
+      message: 'New password does not meet complexity requirements (minimum 10 characters).',
     });
   }
 
+  recordAttempt(passwordChangeAttempts, clientIp, RATE_WINDOW_MS);
   const result = await ldapService.changePassword(mustChangePasswordToken, newPassword);
 
   if (result.success) {
+    auditAuthEvent('PASSWORD_CHANGE_SUCCESS', { ip: clientIp });
     return res.status(200).json(result);
   }
+  auditAuthEvent('PASSWORD_CHANGE_FAILED', { ip: clientIp, message: result.message });
   return res.status(400).json(result);
 };
 
