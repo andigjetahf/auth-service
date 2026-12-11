@@ -1,10 +1,11 @@
-export type AuthStatus = 
+export type AuthStatus =
   | 'SUCCESS'
   | 'MUST_CHANGE_PASSWORD'
   | 'ACCOUNT_LOCKED'
   | 'ACCOUNT_EXPIRED'
   | 'INVALID_CREDENTIALS'
   | 'UNAUTHORIZED_GROUP'
+  | 'MAINTENANCE_MODE'
   | 'SERVICE_ERROR';
 
 export type UserRole = 'ADMIN' | 'USER';
@@ -15,6 +16,7 @@ export interface AuthenticatedUser {
   email: string;
   displayName: string;
   role: UserRole;
+  isTester?: boolean;
   ldapDn: string;
 }
 

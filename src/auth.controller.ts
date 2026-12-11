@@ -43,6 +43,32 @@ function getClientIp(req: Request): string {
   return (req.ip || req.socket.remoteAddress || 'unknown').trim();
 }
 
+async function fetchMaintenanceState(): Promise<{
+  maintenanceEnabled: boolean;
+  maintenanceMessage: string | null;
+}> {
+  try {
+    const res = await fetch(`${config.coreBackendUrl}/api/system/status`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) {
+      return { maintenanceEnabled: false, maintenanceMessage: null };
+    }
+    const data = (await res.json()) as {
+      maintenanceEnabled?: boolean;
+      maintenanceMessage?: string | null;
+    };
+    return {
+      maintenanceEnabled: Boolean(data?.maintenanceEnabled),
+      maintenanceMessage: data?.maintenanceMessage ?? null,
+    };
+  } catch {
+    // Do not hard-lock Admin/login if core-backend is temporarily restarting
+    return { maintenanceEnabled: false, maintenanceMessage: null };
+  }
+}
+
 export const login = async (req: Request, res: Response) => {
   const { username, password } = req.body;
 
@@ -74,10 +100,27 @@ export const login = async (req: Request, res: Response) => {
     const authResult = await ldapService.authenticate(username, password);
 
     if (authResult.status === 'SUCCESS') {
+      if (authResult.user && authResult.user.role !== 'ADMIN' && !authResult.user.isTester) {
+        const maint = await fetchMaintenanceState();
+        if (maint.maintenanceEnabled) {
+          auditAuthEvent('LOGIN_BLOCKED_MAINTENANCE', {
+            username: normalizedUser,
+            ip: clientIp,
+          });
+          return res.status(503).json({
+            status: 'MAINTENANCE_MODE',
+            message:
+              maint.maintenanceMessage ||
+              'Platforma është në Përditësim / Mirëmbajtje. Vetëm Administratori dhe Testerët mund të identifikohen për momentin.',
+          });
+        }
+      }
+
       failedLoginAttempts.delete(rateKey);
       auditAuthEvent('LOGIN_SUCCESS', {
         username: normalizedUser,
         role: authResult.user?.role ?? 'USER',
+        isTester: Boolean(authResult.user?.isTester),
         ip: clientIp,
       });
       return res.status(200).json(authResult);
@@ -178,6 +221,36 @@ export const verifyToken = async (req: Request, res: Response) => {
     return res.status(200).json({ valid: true, payload: decoded });
   } catch (err: any) {
     return res.status(401).json({ valid: false, error: err.message });
+  }
+};
+
+export const listTesters = async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Missing internal authorization token' });
+  }
+
+  const token = authHeader.slice(7).trim();
+  try {
+    const decoded = jwt.verify(token, config.jwt.secret, {
+      issuer: 'ctf-internal',
+    }) as { scope?: string };
+    if (decoded?.scope !== 'tester-discovery') {
+      return res.status(403).json({ error: 'Invalid internal token scope' });
+    }
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired internal token' });
+  }
+
+  try {
+    const testers = await ldapService.listTesterGroupMembers();
+    return res.status(200).json({ testers });
+  } catch (err: any) {
+    console.error('[AuthController] listTesters error:', err);
+    return res.status(503).json({
+      error: 'Failed to query CTFTester members from Active Directory',
+      details: err?.message,
+    });
   }
 };
 

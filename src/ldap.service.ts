@@ -16,10 +16,6 @@ export class LdapService {
    * Authenticates user against Active Directory, checks roles & "Must Change Password" flags
    */
   public async authenticate(username: string, password: string): Promise<AuthResponse> {
-    if (config.devMockAuth) {
-      return this.mockAuthenticate(username, password);
-    }
-
     const adminClient = this.createClient();
 
     try {
@@ -118,43 +114,18 @@ export class LdapService {
         ? attributes.memberOf
         : attributes.memberOf ? [attributes.memberOf] : [];
 
-      const normalizeDn = (dn: string) => dn.toLowerCase().replace(/\s*,\s*/g, ',').trim();
-      const targetAdminDn = normalizeDn(config.ldap.adminGroupDn);
-      const targetAdminCnMatch = targetAdminDn.match(/^(cn=[^,]+)/);
-      const targetAdminCn = targetAdminCnMatch ? targetAdminCnMatch[1] : '';
-
-      const isAdminByGroup = memberOfList.some((groupDn: string) => {
-        const normalized = normalizeDn(groupDn);
-        return (
-          normalized === targetAdminDn ||
-          normalized.includes(targetAdminDn) ||
-          (targetAdminCn && (normalized === targetAdminCn || normalized.startsWith(targetAdminCn + ',')))
-        );
-      });
-
-      const isAdminByUsername = config.adminUsernames.includes(normalizedUsername.toLowerCase());
-      const isAdmin = isAdminByGroup || isAdminByUsername;
-
-      // Check User / Student Group (CTFUser)
-      const targetUserDn = normalizeDn(config.ldap.userGroupDn);
-      const targetUserCnMatch = targetUserDn.match(/^(cn=[^,]+)/);
-      const targetUserCn = targetUserCnMatch ? targetUserCnMatch[1] : '';
-
-      const isUserByGroup = memberOfList.some((groupDn: string) => {
-        const normalized = normalizeDn(groupDn);
-        return (
-          normalized === targetUserDn ||
-          normalized.includes(targetUserDn) ||
-          (targetUserCn && (normalized === targetUserCn || normalized.startsWith(targetUserCn + ',')))
-        );
-      });
+      const isAdmin = this.isMemberOfGroup(memberOfList, config.ldap.adminGroupDn);
+      const isUserByGroup = this.isMemberOfGroup(memberOfList, config.ldap.userGroupDn);
+      const isTester = this.isMemberOfGroup(memberOfList, config.ldap.testerGroupDn);
 
       console.log(`[LDAP] User '${username}' groups:`, memberOfList);
-      console.log(`[LDAP] User '${username}' resolved isAdmin: ${isAdmin}, isUserByGroup: ${isUserByGroup}`);
+      console.log(
+        `[LDAP] User '${username}' resolved isAdmin: ${isAdmin}, isUserByGroup: ${isUserByGroup}, isTester: ${isTester}`
+      );
 
-      // Enforce group membership: user must be in CTFAdmin or CTFUser
-      if (!isAdmin && !isUserByGroup) {
-        console.warn(`[LDAP] Access denied: User '${username}' is in AD but not part of CTFAdmin or CTFUser.`);
+      // Enforce group membership: user must be in CTFAdmin, CTFUser, or CTFTester
+      if (!isAdmin && !isUserByGroup && !isTester) {
+        console.warn(`[LDAP] Access denied: User '${username}' is in AD but not part of CTFAdmin, CTFUser, or CTFTester.`);
         return {
           status: 'UNAUTHORIZED_GROUP',
           message: 'Ju lutem kontaktoni me administratorin Andi Gjeta',
@@ -168,17 +139,20 @@ export class LdapService {
         email: attributes.mail || attributes.userPrincipalName || `${normalizedUsername}@harryfultz.local`,
         displayName: attributes.displayName || attributes.cn || normalizedUsername,
         role: isAdmin ? 'ADMIN' : 'USER',
+        isTester,
         ldapDn: userDn,
       };
 
-      // Sign JWT with distributed shared secret for VM 2 (Frontend) and VM 3 (Core Backend)
+      // Sign JWT with distributed shared secret for VM 2 (Frontend), VM 3 (Core Backend), and Bank
       const token = jwt.sign(
         {
           id: authenticatedUser.id,
           username: authenticatedUser.username,
           email: authenticatedUser.email,
           displayName: authenticatedUser.displayName,
-          role: isAdmin ? 'ADMIN' : 'USER',
+          role: authenticatedUser.role,
+          isTester,
+          ldapDn: authenticatedUser.ldapDn,
         },
         config.jwt.secret,
         {
@@ -291,10 +265,6 @@ export class LdapService {
     mustChangePasswordToken: string,
     newPassword: string
   ): Promise<{ success: boolean; message: string }> {
-    if (config.devMockAuth) {
-      return { success: true, message: 'Password updated successfully in development mock mode.' };
-    }
-
     try {
       const decoded = jwt.verify(mustChangePasswordToken, config.jwt.secret) as any;
       if (decoded.action !== 'MUST_CHANGE_PASSWORD') {
@@ -334,6 +304,104 @@ export class LdapService {
     }
   }
 
+  public async listTesterGroupMembers(): Promise<AuthenticatedUser[]> {
+    const adminClient = this.createClient();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        adminClient.bind(config.ldap.bindDn, config.ldap.bindPassword, (err) => {
+          if (err) return reject(new Error(`AD Service Account Bind Failed: ${err.message}`));
+          resolve();
+        });
+      });
+
+      const escapedTesterDn = this.sanitizeLdapFilter(config.ldap.testerGroupDn);
+      const searchFilter = `(&(objectCategory=person)(objectClass=user)(|(memberOf=${escapedTesterDn})(memberOf:1.2.840.113556.1.4.1941:=${escapedTesterDn})))`;
+      const searchOptions: ldap.SearchOptions = {
+        filter: searchFilter,
+        scope: 'sub',
+        attributes: [
+          'dn',
+          'distinguishedName',
+          'sAMAccountName',
+          'userPrincipalName',
+          'mail',
+          'displayName',
+          'cn',
+          'memberOf',
+          'userAccountControl',
+        ],
+      };
+
+      const entries = await new Promise<any[]>((resolve, reject) => {
+        adminClient.search(config.ldap.baseDn, searchOptions, (err, res) => {
+          if (err) return reject(err);
+          const list: any[] = [];
+          res.on('searchEntry', (item: any) => {
+            list.push(item.pojo);
+          });
+          res.on('error', (searchErr: any) => reject(searchErr));
+          res.on('end', () => resolve(list));
+        });
+      });
+
+      const testers: AuthenticatedUser[] = [];
+      for (const entry of entries) {
+        const attrs = (entry.attributes || []).reduce((acc: any, attr: any) => {
+          acc[attr.type] = attr.values.length === 1 ? attr.values[0] : attr.values;
+          return acc;
+        }, {});
+        const username = String(attrs.sAMAccountName || '').trim();
+        if (!username) continue;
+
+        const uac = parseInt(String(attrs.userAccountControl || '0'), 10);
+        if (!Number.isNaN(uac) && (uac & 2) !== 0) continue; // Skip disabled AD accounts
+
+        const memberOfList: string[] = Array.isArray(attrs.memberOf)
+          ? attrs.memberOf
+          : attrs.memberOf
+          ? [attrs.memberOf]
+          : [];
+        const isAdmin = this.isMemberOfGroup(memberOfList, config.ldap.adminGroupDn);
+        const ldapDn = String(attrs.distinguishedName || entry.objectName || '').trim();
+
+        testers.push({
+          id: username,
+          username,
+          email: String(attrs.mail || attrs.userPrincipalName || `${username}@harryfultz.local`).trim(),
+          displayName: String(attrs.displayName || attrs.cn || username).trim(),
+          role: isAdmin ? 'ADMIN' : 'USER',
+          isTester: true,
+          ldapDn,
+        });
+      }
+
+      return testers;
+    } finally {
+      try {
+        adminClient.unbind(() => {});
+      } catch {
+        // Ignore unbind errors
+      }
+    }
+  }
+
+  private isMemberOfGroup(memberOfList: string[], targetGroupDn: string): boolean {
+    const normalizeDn = (dn: string) => dn.toLowerCase().replace(/\s*,\s*/g, ',').trim();
+    const targetDn = normalizeDn(targetGroupDn);
+    if (!targetDn) return false;
+    const targetCnMatch = targetDn.match(/^(cn=[^,]+)/);
+    const targetCn = targetCnMatch ? targetCnMatch[1] : '';
+
+    return memberOfList.some((groupDn: string) => {
+      const normalized = normalizeDn(groupDn);
+      return (
+        normalized === targetDn ||
+        normalized.includes(targetDn) ||
+        (Boolean(targetCn) && (normalized === targetCn || normalized.startsWith(targetCn + ',')))
+      );
+    });
+  }
+
   private sanitizeLdapFilter(input: string): string {
     return input.replace(/[\\*()\0]/g, (ch) => {
       switch (ch) {
@@ -351,87 +419,6 @@ export class LdapService {
           return ch;
       }
     });
-  }
-
-  /**
-   * Dev mock for testing without live Active Directory server
-   */
-  private mockAuthenticate(username: string, password: string): AuthResponse {
-    const user = username.toLowerCase();
-
-    // Trigger MUST_CHANGE_PASSWORD for student_expired or when password is 'expired'
-    if (user.includes('expired') || password === 'expired') {
-      const mustChangeToken = jwt.sign(
-        { username, dn: `cn=${username},ou=Users,${config.ldap.baseDn}`, action: 'MUST_CHANGE_PASSWORD' },
-        config.jwt.secret,
-        { expiresIn: '15m' as any }
-      );
-
-      return {
-        status: 'MUST_CHANGE_PASSWORD',
-        message: 'Active Directory policy requires you to change your password before continuing.',
-        mustChangePasswordToken: mustChangeToken,
-        errorCode: 'ERROR_PASSWORD_MUST_CHANGE_773',
-      };
-    }
-
-    if (password === 'locked') {
-      return {
-        status: 'ACCOUNT_LOCKED',
-        message: 'Active Directory: Account is locked out due to invalid logon attempts.',
-        errorCode: 'ERROR_ACCOUNT_LOCKED_OUT_775',
-      };
-    }
-
-    if (password === 'wrong') {
-      return {
-        status: 'INVALID_CREDENTIALS',
-        message: 'Invalid username or password',
-        errorCode: 'ERROR_LOGON_FAILURE_52E',
-      };
-    }
-
-    const isAdmin =
-      user.includes('admin') || config.adminUsernames.includes(user);
-    const isUser = user.includes('user') || user.includes('student');
-
-    if (!isAdmin && !isUser) {
-      return {
-        status: 'UNAUTHORIZED_GROUP',
-        message: 'Ju lutem kontaktoni me administratorin Andi Gjeta',
-        errorCode: 'ERROR_NOT_IN_AUTHORIZED_GROUP',
-      };
-    }
-    const authenticatedUser: AuthenticatedUser = {
-      id: username,
-      username,
-      email: `${username}@harryfultz.local`,
-      displayName: isAdmin ? 'Instructor / CTF Administrator' : `Student (${username})`,
-      role: isAdmin ? 'ADMIN' : 'USER',
-      ldapDn: `cn=${username},ou=Users,${config.ldap.baseDn}`,
-    };
-
-    const token = jwt.sign(
-      {
-        id: authenticatedUser.id,
-        username: authenticatedUser.username,
-        email: authenticatedUser.email,
-        displayName: authenticatedUser.displayName,
-        role: authenticatedUser.role,
-      },
-      config.jwt.secret,
-      {
-        expiresIn: config.jwt.expiry as any,
-        issuer: 'ctf-auth-vm1',
-      }
-    );
-
-    return {
-      status: 'SUCCESS',
-      message: 'Active Directory authentication successful (Dev Mock)',
-      token,
-      user: authenticatedUser,
-    };
   }
 }
 
