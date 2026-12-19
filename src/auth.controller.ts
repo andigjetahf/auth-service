@@ -6,9 +6,27 @@ import { config } from './config';
 const RATE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_FAILED_LOGIN_ATTEMPTS = 10;
 const MAX_PASSWORD_CHANGE_ATTEMPTS = 5;
+const MAX_RATE_MAP_ENTRIES = 10_000;
 
 const failedLoginAttempts = new Map<string, number[]>();
 const passwordChangeAttempts = new Map<string, number[]>();
+
+function sweepExpiredAttempts(store: Map<string, number[]>, windowMs: number): void {
+  const now = Date.now();
+  for (const [key, timestamps] of store.entries()) {
+    const kept = timestamps.filter((ts) => now - ts < windowMs);
+    if (kept.length === 0) {
+      store.delete(key);
+    } else if (kept.length !== timestamps.length) {
+      store.set(key, kept);
+    }
+  }
+}
+
+setInterval(() => {
+  sweepExpiredAttempts(failedLoginAttempts, RATE_WINDOW_MS);
+  sweepExpiredAttempts(passwordChangeAttempts, RATE_WINDOW_MS);
+}, RATE_WINDOW_MS).unref();
 
 function auditAuthEvent(event: string, details: Record<string, unknown>): void {
   console.log(
@@ -34,6 +52,15 @@ function pruneAndCount(store: Map<string, number[]>, key: string, windowMs: numb
 
 function recordAttempt(store: Map<string, number[]>, key: string, windowMs: number): number {
   const list = pruneAndCount(store, key, windowMs);
+  if (!store.has(key) && store.size >= MAX_RATE_MAP_ENTRIES) {
+    sweepExpiredAttempts(store, windowMs);
+    if (store.size >= MAX_RATE_MAP_ENTRIES) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey !== undefined) {
+        store.delete(oldestKey);
+      }
+    }
+  }
   list.push(Date.now());
   store.set(key, list);
   return list.length;
@@ -217,7 +244,10 @@ export const verifyToken = async (req: Request, res: Response) => {
 
   const token = authHeader.split(' ')[1];
   try {
-    const decoded = jwt.verify(token, config.jwt.secret);
+    const decoded = jwt.verify(token, config.jwt.secret, {
+      issuer: 'ctf-auth-vm1',
+      algorithms: ['HS256'],
+    });
     return res.status(200).json({ valid: true, payload: decoded });
   } catch (err: any) {
     return res.status(401).json({ valid: false, error: err.message });
@@ -234,6 +264,7 @@ export const listTesters = async (req: Request, res: Response) => {
   try {
     const decoded = jwt.verify(token, config.jwt.secret, {
       issuer: 'ctf-internal',
+      algorithms: ['HS256'],
     }) as { scope?: string };
     if (decoded?.scope !== 'tester-discovery') {
       return res.status(403).json({ error: 'Invalid internal token scope' });

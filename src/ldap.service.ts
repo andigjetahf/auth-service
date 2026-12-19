@@ -5,10 +5,14 @@ import { AuthResponse, AuthenticatedUser } from './types';
 
 export class LdapService {
   private createClient(): ldap.Client {
+    const isLdaps = config.ldap.url.trim().toLowerCase().startsWith('ldaps://');
     return ldap.createClient({
       url: config.ldap.url,
       timeout: 5000,
       connectTimeout: 5000,
+      ...(isLdaps
+        ? { tlsOptions: { rejectUnauthorized: config.ldap.tlsRejectUnauthorized } }
+        : {}),
     });
   }
 
@@ -78,35 +82,43 @@ export class LdapService {
         return acc;
       }, {});
 
-      // 3. Proactive check: pwdLastSet === '0' indicates "Must change password at next logon" in AD
+      // 3. Always verify the user's current password via LDAP bind BEFORE checking pwdLastSet.
+      // Issuing a password-change token pre-bind allowed account takeover for accounts with pwdLastSet=0.
+      // Active Directory returns Win32 data 773 ONLY when the supplied password matches, and 52e when wrong.
+      const userClient = this.createClient();
+      let bindError: any = null;
+      try {
+        bindError = await new Promise<any>((resolve) => {
+          userClient.bind(userDn, password, (err) => {
+            if (err) return resolve(err);
+            resolve(null);
+          });
+        });
+      } finally {
+        try {
+          userClient.unbind(() => {});
+        } catch {
+          // Ignore unbind errors
+        }
+      }
+
+      if (bindError) {
+        return this.parseActiveDirectoryError(bindError, attributes.sAMAccountName || username, userDn);
+      }
+
       if (attributes.pwdLastSet === '0') {
         const mustChangeToken = jwt.sign(
           { username: attributes.sAMAccountName || username, dn: userDn, action: 'MUST_CHANGE_PASSWORD' },
-          config.jwt.secret,
-          { expiresIn: '15m' as any }
+          config.jwt.passwordChangeSecret,
+          { expiresIn: '15m' as any, issuer: 'ctf-auth-vm1-pwd-change', algorithm: 'HS256' }
         );
 
         return {
           status: 'MUST_CHANGE_PASSWORD',
           message: 'Active Directory policy requires you to change your password before logging in.',
           mustChangePasswordToken: mustChangeToken,
-          errorCode: 'DATA_773_PRECHECK',
+          errorCode: 'DATA_773_POSTBIND',
         };
-      }
-
-      // 4. Attempt user bind to verify password
-      const userClient = this.createClient();
-      const bindError = await new Promise<any>((resolve) => {
-        userClient.bind(userDn, password, (err) => {
-          if (err) return resolve(err);
-          resolve(null);
-        });
-      });
-
-      userClient.unbind(() => {});
-
-      if (bindError) {
-        return this.parseActiveDirectoryError(bindError, attributes.sAMAccountName || username, userDn);
       }
 
       // 5. User bind succeeded: parse Active Directory Security Groups (RBAC)
@@ -158,6 +170,7 @@ export class LdapService {
         {
           expiresIn: config.jwt.expiry as any,
           issuer: 'ctf-auth-vm1',
+          algorithm: 'HS256',
         }
       );
 
@@ -181,6 +194,12 @@ export class LdapService {
         status: 'SERVICE_ERROR',
         message: `LDAP Service Failure: ${err.message}`,
       };
+    } finally {
+      try {
+        adminClient.unbind(() => {});
+      } catch {
+        // Ignore unbind errors
+      }
     }
   }
 
@@ -195,8 +214,8 @@ export class LdapService {
     if (errorMsg.includes('data 773') || errorMsg.includes('data 305')) {
       const mustChangeToken = jwt.sign(
         { username, dn: userDn, action: 'MUST_CHANGE_PASSWORD' },
-        config.jwt.secret,
-        { expiresIn: '15m' as any }
+        config.jwt.passwordChangeSecret,
+        { expiresIn: '15m' as any, issuer: 'ctf-auth-vm1-pwd-change', algorithm: 'HS256' }
       );
 
       return {
@@ -211,8 +230,8 @@ export class LdapService {
     if (errorMsg.includes('data 532')) {
       const mustChangeToken = jwt.sign(
         { username, dn: userDn, action: 'MUST_CHANGE_PASSWORD' },
-        config.jwt.secret,
-        { expiresIn: '15m' as any }
+        config.jwt.passwordChangeSecret,
+        { expiresIn: '15m' as any, issuer: 'ctf-auth-vm1-pwd-change', algorithm: 'HS256' }
       );
 
       return {
@@ -265,13 +284,16 @@ export class LdapService {
     mustChangePasswordToken: string,
     newPassword: string
   ): Promise<{ success: boolean; message: string }> {
+    const adminClient = this.createClient();
     try {
-      const decoded = jwt.verify(mustChangePasswordToken, config.jwt.secret) as any;
-      if (decoded.action !== 'MUST_CHANGE_PASSWORD') {
+      const decoded = jwt.verify(mustChangePasswordToken, config.jwt.passwordChangeSecret, {
+        issuer: 'ctf-auth-vm1-pwd-change',
+        algorithms: ['HS256'],
+      }) as any;
+      if (decoded.action !== 'MUST_CHANGE_PASSWORD' || !decoded.dn) {
         throw new Error('Invalid password change token');
       }
 
-      const adminClient = this.createClient();
       await new Promise<void>((resolve, reject) => {
         adminClient.bind(config.ldap.bindDn, config.ldap.bindPassword, (err) => {
           if (err) return reject(err);
@@ -297,10 +319,15 @@ export class LdapService {
         });
       });
 
-      adminClient.unbind(() => {});
       return { success: true, message: 'Active Directory password changed successfully. You may now log in.' };
     } catch (err: any) {
       return { success: false, message: `Failed to change AD password: ${err.message}` };
+    } finally {
+      try {
+        adminClient.unbind(() => {});
+      } catch {
+        // Ignore unbind errors
+      }
     }
   }
 
